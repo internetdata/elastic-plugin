@@ -14,11 +14,10 @@ jobs:
     strategy:
       matrix:
         python: ['3.9', '3.14']
+    # GitHub's own images no longer hold a Python as old as the oldest the loader takes.
+    container: python:${{ matrix.python }}-slim
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python }}
       - run: python3 -m unittest discover tests
 
   elasticsearch:
