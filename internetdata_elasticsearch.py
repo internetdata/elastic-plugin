@@ -19,6 +19,7 @@ import io
 import json
 import os
 import re
+import secrets
 import socket
 import ssl
 import sys
@@ -27,6 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 # ---- What is one brand's. The rest of this file is the same for each. ----
 
@@ -67,6 +69,37 @@ DATABASES = {
     'ispproxy_ip': ('isp', ['provider']),
     'pubproxy_ip': ('public', ['exit', 'entry', 'protocols']),
 }
+
+# Runs before the lookups: every database is asked about one address. Of a list, such as host.ip, that is the first
+# public one, since a lookup of the whole list would mix what two databases say of two addresses.
+CHOOSE = """
+boolean isPrivate(String ip) {
+  for (def start : ['10.', '192.168.', '127.', '169.254.']) {
+    if (ip.startsWith(start)) { return true; }
+  }
+  if (ip.startsWith('172.') || ip.startsWith('100.')) {
+    int dot = ip.indexOf('.', 4);
+    int second = dot < 0 ? 0 : Integer.parseInt(ip.substring(4, dot));
+    if (ip.startsWith('172.')) { return second >= 16 && second < 32; }
+    return second >= 64 && second < 128;
+  }
+  String six = ip.toLowerCase();
+  return six == '::1' || six.startsWith('fe80:') || six.startsWith('fc') || six.startsWith('fd');
+}
+def chosen = [:];
+for (def root : params.roots) {
+  def ip = ctx[root] instanceof Map ? ctx[root].ip : null;
+  if (ip instanceof List) {
+    def open = null;
+    for (def one : ip) {
+      if (one instanceof String && !isPrivate(one)) { open = one; break; }
+    }
+    ip = open;
+  }
+  if (ip instanceof String) { chosen[root] = ['ip': ip]; }
+}
+if (!chosen.isEmpty()) { ctx[params.lookup] = chosen; }
+"""
 
 # Runs after the lookups, on each of params.roots. The country and the network go where the Elastic Common Schema has
 # them, in place of what an earlier geoip processor wrote, and the rest under this brand's own name.
@@ -149,8 +182,18 @@ BATCH_BYTES = 4_000_000
 WORKERS = 4
 
 
+# What reading a download that broke off, or that isn't one, raises.
+UNREADABLE = (OSError, EOFError, zlib.error, http.client.HTTPException, csv.Error, LookupError, ValueError)
+# A run takes minutes, so an index this old, in seconds, is one that broke off.
+LEFT_BEHIND = 12 * 3600
+
+
 class Failure(Exception):
     """Something the reader can act on, said in one line."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 class Elasticsearch:
@@ -207,7 +250,7 @@ class Elasticsearch:
             reason = error.get('reason') if isinstance(error, dict) else str(error)[:300]
             if status in (401, 403):
                 reason = f'{reason}. The README lists the privileges it needs'
-            raise Failure(f'Elasticsearch refused {method} {path.split("?")[0]} ({status}): {reason}')
+            raise Failure(f'Elasticsearch refused {method} {path.split("?")[0]} ({status}): {reason}', status)
         return answer
 
     def send(self, method, path, payload, headers, timeout):
@@ -256,7 +299,10 @@ class Databases:
 
     def ask(self, what, **query):
         with self.open(what, **query) as response:
-            return json.load(response)
+            try:
+                return json.load(response)
+            except UNREADABLE as error:
+                raise Failure(f"can't read what {TITLE} answered: {error}") from error
 
     def licensed(self):
         """The newest version of each database your organization may download today."""
@@ -332,77 +378,88 @@ def document(start, end, six, kept, values):
 
 
 def load(es, databases, database, build, columns):
-    """Puts one build into an index of its own, and answers its name and how many ranges it holds."""
-    index = f'{BRAND}-{database}-{build}'
+    """Puts one build into an index of its own, and answers its name, how many ranges it holds and an address in it."""
+    # Its name is no other run's, so two at once don't take each other's away.
+    index = f'{BRAND}-{database}-{build}-{secrets.token_hex(3)}'
     # Neither searched nor sorted by, these cost only their place in the document, and ES|QL finds them.
-    fields = {
-        name: {'type': kind or 'keyword', 'index': False, 'doc_values': False}
-        for name, _, kind in (c.partition(':') for c in columns)
-    }
-    es.call(
-        'PUT',
-        f'/{index}',
-        {
-            'settings': {
-                'number_of_shards': 1,
-                'number_of_replicas': 0,
-                'refresh_interval': '-1',
-                'index.hidden': True,
-            },
-            'mappings': {'dynamic': 'strict', 'properties': {'range': {'type': 'ip_range'}, **fields}},
-        },
-    )
-    count = 0
-    with (
-        databases.open('download', id=database, format='csvgz') as response,
-        concurrent.futures.ThreadPoolExecutor(WORKERS) as pool,
-    ):
-        download = Hashed(response)
-        with gzip.open(io.BufferedReader(download, 1 << 20), 'rt', encoding='utf-8', newline='') as text:
-            waiting = set()
-            for batch, size in batches(documents(csv.reader(text), columns)):
-                count += size
-                waiting.add(pool.submit(bulk, es, index, batch))
-                if len(waiting) >= WORKERS * 2:
-                    done, waiting = concurrent.futures.wait(waiting, return_when=concurrent.futures.FIRST_COMPLETED)
-                    for finished in done:
-                        finished.result()
-            for rest in waiting:
-                rest.result()
-        while download.read(1 << 20):
-            pass
-    if download.sha256.hexdigest() != databases.ask('checksum', id=database, format='csvgz')['checksums']['sha256']:
+    fields = {name: {'type': kind, 'index': False, 'doc_values': False} for name, kind in typed(columns)}
+    settings = {'number_of_shards': 1, 'number_of_replicas': 0, 'refresh_interval': '-1', 'index.hidden': True}
+    properties = {'range': {'type': 'ip_range'}, **fields}
+    es.call('PUT', f'/{index}', {'settings': settings, 'mappings': {'dynamic': 'strict', 'properties': properties}})
+    try:
+        count, probe = fill(es, databases, database, build, columns, index)
+        es.call('POST', f'/{index}/_refresh')
+        held = es.call('GET', f'/{index}/_count')['count']
+        if held != count:
+            raise Failure(f'Elasticsearch holds {held} of its {count} ranges')
+        return index, count, probe
+    except Failure:
         es.call('DELETE', f'/{index}?ignore_unavailable=true')
+        raise
+    except UNREADABLE as error:
+        es.call('DELETE', f'/{index}?ignore_unavailable=true')
+        reason = str(error) or type(error).__name__
+        raise Failure(f'the download broke off, or is not the file it should be ({reason})') from error
+
+
+def fill(es, databases, database, build, columns, index):
+    """Streams a database into an index, and answers how many ranges that made and an address in the first."""
+    count, probe, waiting = 0, None, set()
+    with databases.open('download', id=database, format='csvgz') as response:
+        download = Hashed(response)
+        pool = concurrent.futures.ThreadPoolExecutor(WORKERS)
+        try:
+            with gzip.open(io.BufferedReader(download, 1 << 20), 'rt', encoding='utf-8', newline='') as text:
+                for batch, size, first in batches(documents(csv.reader(text), columns), build):
+                    count += size
+                    probe = probe or first
+                    waiting.add(pool.submit(bulk, es, index, batch))
+                    if len(waiting) >= WORKERS * 2:
+                        done, waiting = concurrent.futures.wait(waiting, return_when=concurrent.futures.FIRST_COMPLETED)
+                        for finished in done:
+                            finished.result()
+                for rest in waiting:
+                    rest.result()
+            while download.read(1 << 20):
+                pass
+        finally:
+            pool.shutdown(cancel_futures=True)
+    if download.sha256.hexdigest() != databases.ask('checksum', id=database, format='csvgz')['checksums']['sha256']:
         raise Failure('the download does not match its checksum')
-    es.call('POST', f'/{index}/_refresh')
-    held = es.call('GET', f'/{index}/_count')['count']
-    if held != count:
-        raise Failure(f'Elasticsearch holds {held} of its {count} ranges')
-    return index, count
+    if not count:
+        raise Failure('the download holds no ranges')
+    return count, probe
 
 
-def batches(found):
-    lines, bytes_held, size = [], 0, 0
-    for entry in found:
-        line = json.dumps(entry, ensure_ascii=False, separators=(',', ':'))
-        lines.append('{"index":{}}\n' + line + '\n')
-        bytes_held += len(line)
-        size += 1
-        if bytes_held >= BATCH_BYTES:
-            yield ''.join(lines).encode(), size
-            lines, bytes_held, size = [], 0, 0
+def batches(found, build):
+    """Bulk requests of the documents. Each one's number is its ID, so that a request sent twice changes nothing."""
+    lines, held, first = [], 0, None
+    for number_of, entry in enumerate(found, 1):
+        line = json.dumps({**entry, 'build': build}, ensure_ascii=False, separators=(',', ':'))
+        lines.append(f'{{"index":{{"_id":"{number_of}"}}}}\n{line}\n')
+        held += len(line)
+        first = first or entry['range']['gte']
+        if held >= BATCH_BYTES:
+            yield ''.join(lines).encode(), len(lines), first
+            lines, held = [], 0
     if lines:
-        yield ''.join(lines).encode(), size
+        yield ''.join(lines).encode(), len(lines), first
 
 
 def bulk(es, index, batch):
-    answer = es.call('POST', f'/{index}/_bulk?filter_path=errors,items.*.error', batch)
-    if answer.get('errors'):
-        first = next(item['index']['error'] for item in answer['items'] if item.get('index', {}).get('error'))
-        raise Failure(f'Elasticsearch refused a range: {first.get("reason")}')
+    for attempt in range(8):
+        answer = es.call('POST', f'/{index}/_bulk?filter_path=errors,items.*.error.type,items.*.error.reason', batch)
+        if not answer.get('errors'):
+            return
+        refused = [item['index']['error'] for item in answer['items'] if item.get('index', {}).get('error')]
+        # A busy cluster turns some of a request away, and takes it a little later.
+        busy = all(error.get('type') == 'es_rejected_execution_exception' for error in refused)
+        if not busy or attempt == 7:
+            raise Failure(f'Elasticsearch refused a range: {refused[0].get("reason")}')
+        time.sleep(min(2**attempt, 30))
 
 
-def execute(es, database, index, columns):
+def execute(es, database, build, index, columns, probe):
     """Has the policy read the new index, which every node then uses at once, and removes it: the policy has its own."""
     policy = f'{BRAND}-{database}'
     alias = policy
@@ -411,40 +468,62 @@ def execute(es, database, index, columns):
         if old != index:
             actions.insert(0, {'remove_index': {'index': old}})
     es.call('POST', '/_aliases', {'actions': actions})
-    if not policies(es).get(policy):
-        es.call(
-            'PUT',
-            f'/_enrich/policy/{policy}',
-            {
-                'range': {
-                    'indices': alias,
-                    'match_field': 'range',
-                    'enrich_fields': [c.partition(':')[0] for c in columns],
-                },
-            },
-        )
-    task = es.call('POST', f'/_enrich/policy/{policy}/_execute?wait_for_completion=false')['task']
-    while True:
-        state = es.call('GET', f'/_tasks/{task}', missing={'completed': True})
-        if state.get('completed'):
-            break
-        time.sleep(1)
-    phase = state.get('response', {}).get('status', {}).get('phase') or state.get('task', {}).get('status', {}).get(
-        'phase'
-    )
-    if state.get('error') or phase == 'FAILED':
-        raise Failure(
-            f'the enrich policy {policy} failed: {json.dumps(state.get("error") or state.get("response"))[:300]}'
-        )
-    es.call('DELETE', f'/{index}')
+    made = policy not in policies(es)
+    if made:
+        config = {'indices': alias, 'match_field': 'range', 'enrich_fields': [name for name, _ in typed(columns)]}
+        es.call('PUT', f'/_enrich/policy/{policy}', {'range': config})
+    try:
+        task = es.call('POST', f'/_enrich/policy/{policy}/_execute?wait_for_completion=false')['task']
+        while not es.call('GET', f'/_tasks/{task}', missing={'completed': True}).get('completed'):
+            time.sleep(1)
+        # A task that ends doesn't say how, so the policy itself is asked which build it has.
+        for _ in range(30):
+            if build_of(es, policy, probe) == build:
+                return
+            time.sleep(1)
+        raise Failure(f'the enrich policy {policy} did not take the new build: the log of Elasticsearch says why')
+    except Failure:
+        if made:
+            # One that never had an index can be in no pipeline.
+            es.call('DELETE', f'/_enrich/policy/{policy}', missing={})
+        raise
 
 
-def clear(es):
-    """Removes what a run that broke off left behind: a run that ends has no index of its own any more."""
-    for index in es.call('GET', f'/{BRAND}-*?expand_wildcards=all&allow_no_indices=true&filter_path=*.aliases'):
-        database, _, build = index.removeprefix(f'{BRAND}-').rpartition('-')
-        if base_of(database) in DATABASES and re.fullmatch(r'\d{8}', build):
+def build_of(es, policy, probe):
+    """The build a policy answers with, for an address the newest build holds."""
+    lookup = {'enrich': {'policy_name': policy, 'field': 'ip', 'target_field': 'found', 'max_matches': 1}}
+    body = {'pipeline': {'processors': [lookup]}, 'docs': [{'_source': {'ip': probe}}]}
+    try:
+        document = es.call('POST', '/_ingest/pipeline/_simulate', body)['docs'][0]
+    except Failure:
+        return None
+    return document.get('doc', {}).get('_source', {}).get('found', {}).get('build')
+
+
+def typed(columns):
+    """The columns with their types, and the build, which says what a policy holds."""
+    return [(name, kind or 'keyword') for name, _, kind in (column.partition(':') for column in [*columns, 'build'])]
+
+
+def clear(es, older_than):
+    """Removes the index of a run that broke off, which is any that is older than a run takes."""
+    path = f'/{BRAND}-*?expand_wildcards=all&allow_no_indices=true&filter_path=*.settings.index.creation_date'
+    for index, found in es.call('GET', path).items():
+        name = re.fullmatch(rf'{BRAND}-(\w+_v\d+)-\d{{8}}-[0-9a-f]{{6}}', index)
+        age = time.time() - int(found['settings']['index']['creation_date']) / 1000
+        if name and base_of(name[1]) in DATABASES and age > older_than:
             es.call('DELETE', f'/{index}')
+
+
+def drop(es, policy):
+    """Removes an enrich policy, unless another pipeline names it."""
+    try:
+        es.call('DELETE', f'/_enrich/policy/{policy}', missing={})
+        return True
+    except Failure as error:
+        if error.status != 409:
+            raise
+        return False
 
 
 def policies(es):
@@ -452,9 +531,15 @@ def policies(es):
     found = {}
     for entry in es.call('GET', '/_enrich/policy')['policies']:
         config = entry['config'].get('range')
-        if config and config['name'].startswith(f'{BRAND}-'):
+        if config and config['name'].startswith(f'{BRAND}-') and database_of(config['name']):
             found[config['name']] = config['enrich_fields']
     return found
+
+
+def database_of(policy):
+    """The database a policy is of, or None for one this doesn't make."""
+    database = policy.removeprefix(f'{BRAND}-')
+    return database if re.fullmatch(r'\w+_v\d+', database) and base_of(database) in DATABASES else None
 
 
 def looked_up(roots):
@@ -462,8 +547,10 @@ def looked_up(roots):
 
 
 def pipeline(builds, roots):
-    """The ingest pipeline: one lookup for each database and address, then the script that writes what they found."""
-    processors = []
+    """The ingest pipeline: an address of each field, one lookup in each database, and the script that writes it all."""
+    params = {'roots': roots, 'lookup': LOOKUP}
+    choice = {'description': 'Takes one address of each field', 'source': CHOOSE, 'params': params}
+    processors = [{'script': choice}]
     for root in roots:
         for database in builds:
             processors.append(
@@ -471,7 +558,7 @@ def pipeline(builds, roots):
                     'enrich': {
                         'description': f'Looks {root}.ip up in {database}',
                         'policy_name': f'{BRAND}-{database}',
-                        'field': f'{root}.ip',
+                        'field': f'{LOOKUP}.{root}.ip',
                         'target_field': f'{LOOKUP}.{root}.{DATABASES[base_of(database)][0]}',
                         'ignore_missing': True,
                         'max_matches': 1,
@@ -487,7 +574,7 @@ def pipeline(builds, roots):
                 'description': 'Writes what was found',
                 'if': f'ctx.{LOOKUP} != null',
                 'source': SCRIPT,
-                'params': {'roots': roots, 'geo': GEO, 'brand': BRAND, 'lookup': LOOKUP},
+                'params': {**params, 'geo': GEO, 'brand': BRAND},
             }
         }
     )
@@ -525,74 +612,82 @@ def current(es, name):
     """The pipeline's own record of what it was built with."""
     found = es.call('GET', f'/_ingest/pipeline/{name}', missing={}).get(name)
     if found is None:
-        return {}, []
+        return {}, [], None
     meta = found.get('_meta') or {}
     if not str(meta.get('managed_by', '')).startswith(f'{BRAND}-elasticsearch/'):
         raise Failure(
             f'Elasticsearch has an ingest pipeline named {name} that this did not make: choose another with --pipeline'
         )
-    return meta.get('builds', {}), meta.get('fields', [])
+    return meta.get('builds', {}), meta.get('fields', []), meta['managed_by']
+
+
+def subject(database):
+    """What a database says of an address. Two can say the same: IP Geolocation has the country IP Country has."""
+    kind = DATABASES.get(base_of(database), (None,))[0]
+    return 'place' if kind in ('country', 'geolocation') else kind
 
 
 def update(es, databases, args):
-    builds, roots = current(es, args.pipeline)
+    builds, roots, maker = current(es, args.pipeline)
     wanted = choose(databases, args.databases)
+    clear(es, LEFT_BEHIND)
+    known = policies(es)
+    # Another version of this makes another pipeline, though no build is new.
+    stale = args.fields != roots or maker != USER_AGENT
     failed = False
     loaded = {}
-    known = policies(es)
-    stale = args.fields != roots
-    clear(es)
     for database in wanted:
         columns = DATABASES[base_of(database)][1]
-        names = [column.partition(':')[0] for column in columns]
+        fields = [name for name, _ in typed(columns)]
+        policy = f'{BRAND}-{database}'
         try:
             build = databases.ask('metadata', id=database)['updated'].replace('-', '')
-            policy = f'{BRAND}-{database}'
-            if builds.get(database) == build and known.get(policy) == names:
+            if builds.get(database) == build and known.get(policy) == fields:
                 say(f'{database}: {build} is loaded already')
                 loaded[database] = build
                 continue
             started = time.monotonic()
-            index, count = load(es, databases, database, build, columns)
-            if policy in known and known[policy] != names:
-                # A policy can't change, nor go while the pipeline names it: the pipeline does without it for a moment.
-                rest = {
-                    name: made
-                    for name, made in {**builds, **loaded}.items()
-                    if name != database and f'{BRAND}-{name}' in known
-                }
-                es.call('PUT', f'/_ingest/pipeline/{args.pipeline}', pipeline(rest, roots or args.fields))
-                es.call('DELETE', f'/_enrich/policy/{policy}')
-                stale = True
-            execute(es, database, index, columns)
+            index, count, probe = load(es, databases, database, build, columns)
+            try:
+                if policy in known and known[policy] != fields:
+                    # A policy can't change, nor go while a pipeline names it: ours does without it for a moment.
+                    rest = {name: made for name, made in {**builds, **loaded}.items() if name != database}
+                    there = {name: made for name, made in rest.items() if f'{BRAND}-{name}' in known}
+                    es.call('PUT', f'/_ingest/pipeline/{args.pipeline}', pipeline(there, roots or args.fields))
+                    stale = True
+                    es.call('DELETE', f'/_enrich/policy/{policy}')
+                execute(es, database, build, index, columns, probe)
+            finally:
+                es.call('DELETE', f'/{index}?ignore_unavailable=true')
             loaded[database] = build
             say(f'{database}: loaded {build}, {count:,} ranges in {time.monotonic() - started:.0f} s')
         except Failure as error:
             failed = True
             say(f'{database}: {error}')
-            if database in builds:
-                loaded[database] = builds[database]
+            # What answered this until now goes on doing so, where its policy is still there.
+            there = policies(es)
+            for old, made in builds.items():
+                if subject(old) == subject(database) and f'{BRAND}-{old}' in there:
+                    loaded.setdefault(old, made)
     if not loaded:
         raise Failure('no database is loaded, so there is no pipeline to make')
     if stale or loaded != builds:
         es.call('PUT', f'/_ingest/pipeline/{args.pipeline}', pipeline(loaded, args.fields))
-        say(
-            f'the ingest pipeline {args.pipeline} looks up {looked_up(args.fields)} in {len(loaded)} databases'
-        )
+        say(f'the ingest pipeline {args.pipeline} looks up {looked_up(args.fields)} in {len(loaded)} databases')
     for policy in policies(es):
-        if policy.removeprefix(f'{BRAND}-') not in loaded:
-            es.call('DELETE', f'/_enrich/policy/{policy}')
-            say(f'removed {policy}, which the pipeline no longer uses')
+        if database_of(policy) not in loaded and drop(es, policy):
+            say(f'removed {policy}, which no pipeline uses')
     return failed
 
 
 def remove(es, _, args):
     if current(es, args.pipeline)[0]:
         es.call('DELETE', f'/_ingest/pipeline/{args.pipeline}')
-    for policy in policies(es):
-        es.call('DELETE', f'/_enrich/policy/{policy}')
-    clear(es)
+    left = [policy for policy in sorted(policies(es)) if not drop(es, policy)]
+    clear(es, 0)
     say(f'removed the ingest pipeline {args.pipeline} and its enrich policies')
+    if left:
+        say(f'left {", ".join(left)}, which another pipeline uses')
     return False
 
 
@@ -639,6 +734,9 @@ def main():
     parser.add_argument('--version', action='version', version=USER_AGENT)
     args = parser.parse_args()
     try:
+        nested = [name for name in args.fields if not re.fullmatch(r'\w+', name)]
+        if nested:
+            raise Failure(f'--fields names {", ".join(nested)}: it takes a field that has an ip, such as source')
         url = env('ELASTICSEARCH_URL')
         if not url:
             raise Failure('ELASTICSEARCH_URL is not set')

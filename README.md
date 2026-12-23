@@ -52,10 +52,10 @@ python3 internetdata_elasticsearch.py
 It loads every database you're licensed for, and says so:
 
 ```
-ip_country_v1: loaded 20261223, 2,598,654 ranges in 178 s
-ip_asn_v1: loaded 20261223, 506,790 ranges in 37 s
-tor_ip_v1: loaded 20261223, 13,796 ranges in 5 s
-relay_ip_v1: loaded 20261223, 153,138 ranges in 10 s
+ip_country_v1: loaded 20261223, 2,598,654 ranges in 206 s
+ip_asn_v1: loaded 20261223, 506,790 ranges in 68 s
+tor_ip_v1: loaded 20261223, 13,796 ranges in 11 s
+relay_ip_v1: loaded 20261223, 153,138 ranges in 13 s
 the ingest pipeline internetdata looks up source.ip, destination.ip in 4 databases
 ```
 
@@ -99,7 +99,7 @@ Most of the databases are rebuilt every day. Run the loader once a day, such as 
 17 11 * * * . /etc/internetdata.env && python3 /opt/internetdata_elasticsearch.py
 ```
 
-It loads only what has a new build. Each build goes into an index of its own, the enrich policy reads that index, and Elasticsearch moves to it at once, so no event goes without in between. When something fails, the last build stays in use, and the loader says why and exits with `1`.
+It loads only what has a new build. Each build goes into an index of its own, the enrich policy reads that index, and Elasticsearch moves to it at once, so no event goes without in between. When something fails, the last build stays in use, and the loader says why and exits with `1`. The `build` field of each policy says which build it holds.
 
 ## Fields
 
@@ -120,7 +120,7 @@ The place and the network go into the fields the [Elastic Common Schema](https:/
 
 A field is there only when a database has its value, and a flag only when it's true: an address with no `vpn` isn't known to be one, or you have no VPN IP loaded. IP Geolocation replaces what an earlier `geoip` processor wrote in `source.geo`. IP Country does so only where the two disagree on the country, so a city that fits stays.
 
-An `ip` that isn't an address gets the tag `_internetdata_lookup_failure`, and the event goes in as it came.
+Where `ip` is a list, as `host.ip` is, the first public address in it is looked up. An `ip` that isn't an address gets the tag `_internetdata_lookup_failure`, and the event goes in as it came.
 
 ## Settings
 
@@ -130,12 +130,12 @@ An `ip` that isn't an address gets the tag `_internetdata_lookup_failure`, and t
 | `--fields` | `source,destination` | Whose `.ip` to look up, such as `client,server` or `host` |
 | `--pipeline` | `internetdata` | The name of the ingest pipeline |
 
-It reads `ELASTICSEARCH_USERNAME` and `ELASTICSEARCH_PASSWORD` in place of an API key, and `ELASTICSEARCH_CA_CERTS`, a file with the certificate of your own authority. `python3 internetdata_elasticsearch.py remove` takes the pipeline and its policies away again, once no other pipeline names it.
+It reads `ELASTICSEARCH_USERNAME` and `ELASTICSEARCH_PASSWORD` in place of an API key, and `ELASTICSEARCH_CA_CERTS`, a file with the certificate of your own authority. `python3 internetdata_elasticsearch.py remove` takes the pipeline and its policies away again, once no other pipeline names it. Two pipelines, with `--pipeline`, share the policies of the databases they have in common.
 
 ## What it costs
 
 - **Disk**: the four open databases take 185 MB on each node that ingests, and twice that for the moment a build is swapped.
-- **Indexing**: on four cores, Elasticsearch 9.5 took in 60,000 small events a second without the pipeline. With the four databases it took in 32,000 where addresses came again, as they do in most logs, and 8,000 where every event brought a new one.
+- **Indexing**: on four cores, Elasticsearch 9.5 took in 34,000 small events a second without the pipeline. With the four databases it took in 17,000 where addresses came again, as they do in most logs, and 9,000 where every event brought a new one.
 
 ## Development
 

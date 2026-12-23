@@ -193,7 +193,7 @@ if tuple(map(int, version.split('.')[:2])) >= (8, 12):
 # With IP Country alone, the place another database gave stays where the two agree on the country.
 code, said = run('--databases', 'ip_country_v1,ip_asn_v1', '--fields', 'client')
 equal(code, 0, said)
-assert 'removed internetdata-vpn_ip_v1, which the pipeline no longer uses' in said, said
+assert 'removed internetdata-vpn_ip_v1, which no pipeline uses' in said, said
 kept = enriched(
     {
         'client': {'ip': '198.51.100.10', 'geo': {'country_iso_code': 'DE', 'city_name': 'Berlin'}},
@@ -281,14 +281,65 @@ code, said = run('--databases', 'ip_country_v1,ip_asn_v1')
 equal(code, 0, said)
 equal(enriched({'source': {'ip': '198.51.100.10'}})['source']['as']['organization']['name'], 'Next Hosting')
 
-# What a run that broke off left behind is cleared away, and nobody else's index.
-admin.call('PUT', '/internetdata-ip_asn_v1-20261201', {})
-admin.call('PUT', '/internetdata-reports', {})
+# Another version of the loader makes the pipeline again, though no build is new.
+made = admin.call('GET', '/_ingest/pipeline/internetdata')['internetdata']
+older = {**made['_meta'], 'managed_by': 'internetdata-elasticsearch/0.9.0'}
+admin.call('PUT', '/_ingest/pipeline/internetdata', {'_meta': older, 'processors': made['processors'][-1:]})
 code, said = run('--databases', 'ip_country_v1,ip_asn_v1')
-equal([code, list(admin.call('GET', '/internetdata-*?expand_wildcards=all'))], [0, ['internetdata-reports']], said)
+equal([code, said.count('is loaded already')], [0, 2], said)
+equal(enriched({'source': {'ip': '198.51.100.10'}})['source']['as']['number'], 64497)
 
-# What goes wrong says so, and leaves what works alone.
+# What someone else made under a name like ours stays, and so does what another run is filling.
+admin.call(
+    'PUT', '/internetdata-reports', {'mappings': {'properties': {'range': {'type': 'ip_range'}, 'a': {'type': 'long'}}}}
+)
+theirs = {'range': {'indices': 'internetdata-reports', 'match_field': 'range', 'enrich_fields': ['a']}}
+admin.call('PUT', '/_enrich/policy/internetdata-reports', theirs)
+admin.call('PUT', '/internetdata-ip_asn_v1-20261224-abcdef', {})
+# A second pipeline shares the policies, and takes none away that the first still names.
+code, said = run('--pipeline', 'web', '--databases', 'ip_asn_v1', '--fields', 'client')
+equal(code, 0, said)
+code, said = run('remove', '--pipeline', 'web')
+equal(code, 0, said)
+assert 'left internetdata-ip_asn_v1, internetdata-ip_country_v1, which another pipeline uses' in said, said
+equal(
+    sorted(entry['config']['range']['name'] for entry in admin.call('GET', '/_enrich/policy')['policies']),
+    [
+        'internetdata-ip_asn_v1',
+        'internetdata-ip_country_v1',
+        'internetdata-reports',
+    ],
+)
+equal(list(admin.call('GET', '/internetdata-*?expand_wildcards=all')), ['internetdata-reports'])
+equal(enriched({'source': {'ip': '198.51.100.10'}})['source']['geo']['country_iso_code'], 'DE')
+
+# Every database is asked about one address of a list, the first public one.
+listed = enriched(
+    {'source': {'ip': ['10.0.0.1', '198.51.100.10', '203.0.113.50']}, 'destination': {'ip': ['10.0.0.1']}}
+)
+equal([listed['source']['as']['number'], listed['source']['geo']['country_iso_code']], [64497, 'DE'])
+equal(listed['destination'], {'ip': ['10.0.0.1']})
+for address, network in (('172.15.0.1', None), ('172.31.0.1', None), ('100.64.0.1', None), ('fe80::1', None)):
+    equal(
+        enriched({'source': {'ip': [address, '198.51.100.10']}})['source'].get('as', {}).get('number'),
+        64497 if address != '172.15.0.1' else network,
+        address,
+    )
+
+# What goes wrong says so, and leaves what works alone: a download cut short, and one that is to take another's place.
 api.updated = '2026-12-25'
+api.truncated.add('ip_asn_v1')
+api.broken.add('ip_geolocation_v1')
+code, said = run('--databases', 'ip_geolocation_v1,ip_asn_v1,tor_ip_v1')
+equal(code, 1, said)
+assert 'ip_asn_v1: the download broke off' in said, said
+assert 'ip_geolocation_v1: the download does not match its checksum' in said, said
+assert 'tor_ip_v1: loaded 20261225' in said, said
+still = enriched({'source': {'ip': '198.51.100.10'}})['source']
+equal([still['geo']['country_iso_code'], still['as']['organization']['name']], ['DE', 'Next Hosting'])
+api.truncated.clear()
+code, said = run('--fields', 'source.nat')
+equal([code, 'it takes a field that has an ip' in said], [1, True], said)
 api.broken.add('ip_asn_v1')
 code, said = run('--databases', 'ip_country_v1,ip_asn_v1,mobproxy_ip_7d_v1')
 equal(code, 1, said)

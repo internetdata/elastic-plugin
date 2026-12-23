@@ -10,10 +10,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-PLACE = (
-    'start_ip,end_ip,continent,country,country_name,region_code,region,city,'
-    'latitude,longitude,timezone,postal_code'
-)
+PLACE = 'start_ip,end_ip,continent,country,country_name,region_code,region,city,latitude,longitude,timezone,postal_code'
 COUNTRY = 'start_ip,end_ip,continent,continent_name,country,country_name,timezone,currency_code'
 DATABASES = {
     'ip_country_v1': f"""{COUNTRY}
@@ -61,6 +58,7 @@ class DatabaseApi:
         self.agents = set()
         self.downloads = []
         self.broken = set()
+        self.truncated = set()
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -69,11 +67,11 @@ class DatabaseApi:
                 query = {name: values[0] for name, values in parse_qs(url.query).items()}
                 if url.path.startswith('/storage/'):
                     # A presigned link refuses a request that signs in as well.
-                    return self.answer(
-                        400 if self.headers['Authorization'] else 200,
-                        api.file(url.path.rsplit('/', 1)[1]),
-                        'application/gzip',
-                    )
+                    database = url.path.rsplit('/', 1)[1]
+                    file = api.file(database)
+                    if database in api.truncated:
+                        file = file[: len(file) // 2]
+                    return self.answer(400 if self.headers['Authorization'] else 200, file, 'application/gzip')
                 api.agents.add(self.headers['User-Agent'])
                 if self.headers['Authorization'] != 'Bearer test-key':
                     return self.answer(401, {'rc': 'UNAUTHORIZED'})
