@@ -1,0 +1,140 @@
+"""What the loader makes of a database, without Elasticsearch: python3 -m unittest discover tests"""
+
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, os.path.dirname(__file__))
+
+import internetdata_elasticsearch as loader  # noqa: E402
+from stand_in import DATABASES, DatabaseApi, rows  # noqa: E402
+
+
+def ranges(database, columns):
+    return [
+        (d['range']['gte'], d['range']['lte'], {k: v for k, v in d.items() if k != 'range'})
+        for d in loader.documents(rows(DATABASES[database]), columns)
+    ]
+
+
+class Documents(unittest.TestCase):
+    def test_neighbors_that_say_the_same_are_one_range(self):
+        self.assertEqual(
+            ranges('vpn_ip_v1', ['provider']),
+            [
+                ('198.51.100.10', '198.51.100.11', {'provider': 'example_vpn'}),
+                ('198.51.100.12', '198.51.100.12', {}),
+            ],
+        )
+        self.assertEqual(
+            [found[:2] for found in ranges('ip_country_v1', ['country'])],
+            [
+                ('192.0.2.0', '192.0.2.255'),
+                ('198.51.100.0', '198.51.100.255'),
+                ('203.0.113.0', '203.0.113.255'),
+                ('2001:db8::', '2001:db8:ffff:ffff:ffff:ffff:ffff:ffff'),
+            ],
+        )
+
+    def test_values_keep_their_types_and_empty_ones_are_left_out(self):
+        self.assertEqual(
+            ranges('ip_asn_v1', ['asn:long', 'name', 'domain'])[-1][2], {'asn': 64499, 'name': 'Örnek "Net" Networks'}
+        )
+        place = ranges('ip_geolocation_v1', ['latitude:double', 'postal_code'])[0][2]
+        self.assertEqual(place, {'latitude': 50.11092, 'postal_code': '60311'})
+
+    def test_the_last_ipv4_address_and_the_first_ipv6_one_are_not_neighbors(self):
+        text = 'start_ip,end_ip,provider\n255.255.255.255,255.255.255.255,a\n::,::1,a'
+        self.assertEqual(len(list(loader.documents(rows(text), ['provider']))), 2)
+
+    def test_single_addresses(self):
+        self.assertEqual(
+            ranges('resproxy_ip_7d_v1', ['provider']),
+            [('203.0.113.50', '203.0.113.50', {'provider': 'example_proxies'})],
+        )
+
+    def test_a_column_the_file_has_no_longer(self):
+        found = list(loader.documents(rows('ip,provider\n203.0.113.1,a'), ['provider', 'confidence']))
+        self.assertEqual(found, [{'provider': 'a', 'range': {'gte': '203.0.113.1', 'lte': '203.0.113.1'}}])
+
+    def test_an_empty_database(self):
+        self.assertEqual(list(loader.documents(rows('ip,provider'), ['provider'])), [])
+
+
+class Choice(unittest.TestCase):
+    def setUp(self):
+        self.api = DatabaseApi()
+        self.databases = loader.Databases('test-key', f'http://127.0.0.1:{self.api.port}')
+
+    def test_what_is_licensed_and_one_window_of_each_proxy_database(self):
+        self.api.rows['resproxy_ip_30d_v1'] = self.api.rows['resproxy_ip_7d_v1']
+        chosen = loader.choose(self.databases, [])
+        self.assertIn('resproxy_ip_7d_v1', chosen)
+        self.assertNotIn('resproxy_ip_30d_v1', chosen)
+        self.assertIn('dcproxy_ip_30d_v1', chosen)
+        self.assertNotIn('mobproxy_ip_7d_v1', chosen)
+        self.assertNotIn('ip_country_v1', chosen, 'IP Geolocation has the country too')
+
+    def test_an_entry_of_the_list_with_no_version_is_passed_over(self):
+        self.databases.ask = lambda what: {
+            'databases': [
+                {'base': 'ip_asn', 'standing': 'licensed', 'versions': []},
+                {'base': 'new_kind'},
+                {
+                    'base': 'tor_ip',
+                    'standing': 'licensed',
+                    'versions': [{'id': 'tor_ip_v2', 'version': 2}, {'id': 'tor_ip_v1', 'version': 1}],
+                },
+            ]
+        }
+        self.assertEqual(self.databases.licensed(), {'tor_ip': 'tor_ip_v2'})
+
+    def test_one_vpn_database(self):
+        self.api.rows['vpn_ip_extended_v1'] = self.api.rows['vpn_ip_v1']
+        self.assertEqual(
+            [name for name in loader.choose(self.databases, []) if name.startswith('vpn')], ['vpn_ip_extended_v1']
+        )
+
+    def test_a_database_the_pipeline_has_no_use_for(self):
+        with self.assertRaisesRegex(loader.Failure, 'asn_whois_v1, which the pipeline has no use for'):
+            loader.choose(self.databases, ['ip_asn_v1', 'asn_whois_v1'])
+
+    def test_a_key_that_is_wrong(self):
+        with self.assertRaisesRegex(loader.Failure, 'does not accept the key'):
+            loader.Databases('wrong', f'http://127.0.0.1:{self.api.port}').licensed()
+
+    def test_every_call_names_the_loader(self):
+        self.databases.licensed()
+        self.assertEqual(self.api.agents, {f'internetdata-elasticsearch/{loader.VERSION}'})
+
+
+class Connection(unittest.TestCase):
+    def test_addresses_of_elasticsearch(self):
+        for url, expected in {
+            'https://es.example.com': (True, 'es.example.com', 443, ''),
+            'http://localhost:9200': (False, 'localhost', 9200, ''),
+            'es.example.com:9243/path/': (True, 'es.example.com', 9243, '/path'),
+            'http://localhost': (False, 'localhost', 9200, ''),
+        }.items():
+            es = loader.Elasticsearch(url)
+            self.assertEqual((es.secure, es.host, es.port, es.prefix), expected, url)
+
+    def test_one_that_never_answered_is_not_waited_for(self):
+        waits = []
+        loader.time.sleep, real = waits.append, loader.time.sleep
+        try:
+            es = loader.Elasticsearch('http://127.0.0.1:9')
+            with self.assertRaisesRegex(loader.Failure, "can't reach Elasticsearch at 127.0.0.1:9"):
+                es.call('GET', '/')
+            self.assertEqual(waits, [])
+            es.answered = True
+            with self.assertRaises(loader.Failure):
+                es.call('GET', '/')
+            self.assertEqual(waits, [1, 2, 4, 8, 16, 30, 30])
+        finally:
+            loader.time.sleep = real
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,6 @@
+{
+  "cluster": ["manage_enrich", "manage_ingest_pipelines", "monitor"],
+  "indices": [
+    { "names": ["internetdata-*"], "privileges": ["all"] }
+  ]
+}

@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  loader:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.9', '3.14']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python3 -m unittest discover tests
+
+  elasticsearch:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        version: ['9.5.8', '8.19.26', '7.17.28']
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash scripts/e2e.sh ${{ matrix.version }}

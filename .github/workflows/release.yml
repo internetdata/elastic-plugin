@@ -1,0 +1,34 @@
+name: Release
+
+# A v<version> tag is the release: this puts the loader on the tag's GitHub Release, where the README downloads it from,
+# with the version's CHANGELOG.md section as its notes, and a re-run edits the release rather than failing on it.
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+jobs:
+  github-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag names the loader's version
+        run: |
+          grep -qxF "VERSION = '${GITHUB_REF_NAME#v}'" internetdata_elasticsearch.py ||
+            { echo "${GITHUB_REF_NAME} is not internetdata_elasticsearch.py's version" >&2; exit 1; }
+      - name: GitHub Release from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="$v" '/^## /{ if (found) exit; found = ($2 == v); next } found' CHANGELOG.md > notes.md
+          grep -q '^### ' notes.md || { echo "CHANGELOG.md has no section for ${v}" >&2; exit 1; }
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ; then
+            gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+          fi
+          gh release upload "$GITHUB_REF_NAME" internetdata_elasticsearch.py --clobber
