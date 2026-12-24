@@ -92,13 +92,46 @@ void forget(def at, String field) {
 CHOOSE = (
     FORGET
     + """
-boolean isAddress(String ip) {
-  for (int i = 0; i < ip.length(); i++) {
-    char c = ip.charAt(i);
-    if (!(c >= (char)'0' && c <= (char)'9' || c >= (char)'a' && c <= (char)'f' || c >= (char)'A' && c <= (char)'F'
-        || c == (char)'.' || c == (char)':')) { return false; }
+boolean isFour(String ip) {
+  int parts = 0;
+  int start = 0;
+  for (int i = 0; i <= ip.length(); i++) {
+    if (i < ip.length() && ip.charAt(i) != (char)'.') {
+      if (ip.charAt(i) < (char)'0' || ip.charAt(i) > (char)'9') { return false; }
+      continue;
+    }
+    String part = ip.substring(start, i);
+    if (part.isEmpty() || part.length() > 3 || part.length() > 1 && part.startsWith('0')) { return false; }
+    if (Integer.parseInt(part) > 255) { return false; }
+    parts++;
+    start = i + 1;
   }
-  return ip.indexOf('.') > 0 || ip.indexOf(':') >= 0;
+  return parts == 4;
+}
+boolean isAddress(String ip) {
+  int last = ip.lastIndexOf(':');
+  if (last < 0) { return isFour(ip); }
+  String six = ip;
+  if (ip.indexOf('.') >= 0) {
+    if (!isFour(ip.substring(last + 1))) { return false; }
+    six = ip.substring(0, last + 1) + '0:0';
+  }
+  int gap = six.indexOf('::');
+  if (gap >= 0 && six.indexOf('::', gap + 1) >= 0) { return false; }
+  if (six.startsWith(':') && gap != 0 || six.endsWith(':') && !six.endsWith('::')) { return false; }
+  int groups = 0;
+  int digits = 0;
+  for (int i = 0; i < six.length(); i++) {
+    char c = six.charAt(i);
+    if (c == (char)':') { digits = 0; continue; }
+    if (!(c >= (char)'0' && c <= (char)'9' || c >= (char)'a' && c <= (char)'f' || c >= (char)'A' && c <= (char)'F')) {
+      return false;
+    }
+    digits++;
+    if (digits == 1) { groups++; }
+    if (digits > 4) { return false; }
+  }
+  return gap >= 0 ? groups < 8 : groups == 8;
 }
 boolean isPrivate(String text) {
   String ip = text.toLowerCase();
@@ -167,6 +200,14 @@ for (def root : params.roots) {
     Map had = [:];
     gather(ctx, root + '.geo', had);
     gather(side, 'geo', had);
+    if (ctx[root] instanceof List) {
+      // Only what the map that holds this address says.
+      for (def one : ctx[root]) {
+        if (one instanceof Map && (one.ip == found.ip || one.ip instanceof List && one.ip.contains(found.ip))) {
+          gather(one, 'geo', had);
+        }
+      }
+    }
     def geo = found.geolocation == null && had.country_iso_code == place.country ? had : [:];
     for (def field : params.geo.entrySet()) {
       if (place[field.getValue()] != null) { geo[field.getKey()] = place[field.getValue()]; }

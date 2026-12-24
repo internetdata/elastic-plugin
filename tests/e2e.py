@@ -330,6 +330,15 @@ for address, passed_over in (
     ('172.', True),
     ('unknown', True),
     ('-', True),
+    ('203.0.113.9:443', True),
+    ('999.1.1.1', True),
+    ('1.2.3', True),
+    ('198.51.100.010', True),
+    ('12:30', True),
+    ('cafe.be', True),
+    (':1::2', True),
+    ('1:2:3:4:5:6:7:8:9', True),
+    ('2001:db8::ffff::1', True),
     ('', True),
 ):
     listed = enriched({'source': {'ip': [address, '198.51.100.10']}})
@@ -367,6 +376,10 @@ for written in (
     fits = enriched(written)
     equal([fits['source']['geo']['city_name'], fits['source']['geo']['continent_name']], ['Berlin', 'Europe'], written)
     equal([key for key in [*fits, *fits['source']] if 'geo.' in key or '.geo' in key], [], written)
+# In a list, that is the city beside the address looked up, not beside another.
+berlin = {'country_iso_code': 'DE', 'city_name': 'Berlin'}
+listed = enriched({'source': [{'ip': '198.51.100.10', 'geo': berlin}, {'ip': '10.0.0.1', 'geo': {**berlin, 'city_name': 'Bonn'}}]})
+equal([listed['source'][-1]['geo']['city_name'], len(listed['source'])], ['Berlin', 3])
 # An older answer goes, and so does one that the log's sender wrote.
 equal(enriched({'source': {'ip': '10.0.0.1'}, 'internetdata': {'source': {'tor': True}}}), {'source': {'ip': '10.0.0.1'}})
 equal(
