@@ -60,6 +60,8 @@ class Documents(unittest.TestCase):
 
     def test_an_empty_database(self):
         self.assertEqual(list(loader.documents(rows('ip,provider'), ['provider'])), [])
+        with self.assertRaisesRegex(ValueError, 'it is empty'):
+            list(loader.documents(rows(''), ['provider']))
 
 
 class Choice(unittest.TestCase):
@@ -108,6 +110,24 @@ class Choice(unittest.TestCase):
         self.databases.licensed()
         self.assertEqual(self.api.agents, {f'internetdata-elasticsearch/{loader.VERSION}'})
 
+    def test_an_answer_that_is_no_http(self):
+        real = loader.urllib.request.urlopen
+        loader.urllib.request.urlopen = self.garbled
+        try:
+            with self.assertRaisesRegex(loader.Failure, "can't reach InternetData"):
+                self.databases.licensed()
+        finally:
+            loader.urllib.request.urlopen = real
+
+    def garbled(self, *_, **__):
+        raise loader.http.client.BadStatusLine('x')
+
+    def test_a_setting_from_a_file_with_windows_line_endings(self):
+        loader.os.environ['INTERNETDATA_TEST'] = 'a key\r'
+        self.assertEqual(loader.env('INTERNETDATA_TEST'), 'a key')
+        del loader.os.environ['INTERNETDATA_TEST']
+        self.assertEqual(loader.env('INTERNETDATA_TEST', 'none'), 'none')
+
 
 class Cluster:
     """Elasticsearch as far as one test needs it: what each call answers, by its method and path, and what was asked."""
@@ -134,6 +154,32 @@ class Loading(unittest.TestCase):
 
     def tearDown(self):
         loader.time.sleep = self.real
+
+    def test_a_build_that_comes_out_during_the_download(self):
+        api = DatabaseApi()
+        databases = loader.Databases('test-key', f'http://127.0.0.1:{api.port}')
+        ask, asked = databases.ask, []
+
+        def newer(what, **query):
+            asked.append(what)
+            return ask(what, **query) if len(asked) == 1 else {'checksums': {'sha256': 'the next build'}}
+
+        databases.ask = newer
+        count, probe = loader.fill(Cluster(), databases, 'tor_ip_v1', '20261223', ['confidence'], 'x')
+        self.assertEqual((count, probe, asked), (1, '198.51.100.66', ['checksum', 'checksum']))
+        asked.append('one more')
+        with self.assertRaisesRegex(loader.Failure, 'does not match its checksum'):
+            loader.fill(Cluster(), databases, 'tor_ip_v1', '20261223', ['confidence'], 'x')
+
+    def test_a_pipeline_that_holds_no_database_is_removed_too(self):
+        ours = {'internetdata': {'_meta': {'managed_by': loader.USER_AGENT, 'builds': {}}}}
+        es = Cluster(**{'GET/_ingest': ours, 'GET/_enrich': {'policies': []}})
+        said, loader.say = loader.say, lambda line: None
+        try:
+            loader.remove(es, None, loader.argparse.Namespace(pipeline='internetdata'))
+        finally:
+            loader.say = said
+        self.assertIn(('DELETE', '/_ingest/pipeline/internetdata'), es.calls)
 
     def test_a_request_sent_twice_changes_nothing(self):
         found = [{'provider': 'a', 'range': {'gte': f'203.0.113.{n}', 'lte': f'203.0.113.{n}'}} for n in range(3)]

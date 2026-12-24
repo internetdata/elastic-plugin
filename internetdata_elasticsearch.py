@@ -36,6 +36,8 @@ BRAND = 'internetdata'
 TITLE = 'InternetData'
 VERSION = '1.0.0'
 SITE = 'https://internetdata.io'
+DATABASE_API = '/api/v2/database'
+EXAMPLE = 'ip_country_v1,ip_asn_v1'
 
 # Each database's kind, which the pipeline knows it by, and the columns that are kept. A column named with a type is a
 # number in Elasticsearch, and every other a keyword.
@@ -70,40 +72,76 @@ DATABASES = {
     'pubproxy_ip': ('public', ['exit', 'entry', 'protocols']),
 }
 
+# Removes a field however its keys are written: a.b is one key to a script, and to Elasticsearch the same field as b
+# under a, as it is in a map inside a list.
+FORGET = """
+void forget(def at, String field) {
+  if (at instanceof List) {
+    for (def one : at) { forget(one, field); }
+  } else if (at instanceof Map) {
+    for (def key : new ArrayList(at.keySet())) {
+      if (key == field || key.startsWith(field + '.')) { at.remove(key); }
+    }
+  }
+}
+"""
+
 # Runs before the lookups: every database is asked about one address. Of a list, such as host.ip, that is the first
-# public one, since a lookup of the whole list would mix what two databases say of two addresses.
-CHOOSE = """
-boolean isPrivate(String ip) {
-  for (def start : ['10.', '192.168.', '127.', '169.254.']) {
+# public one, since a lookup of the whole list would mix what two databases say of two addresses. What the event says
+# already under this brand's name goes, whether it's an older answer or something its sender wrote.
+CHOOSE = (
+    FORGET
+    + """
+boolean isAddress(String ip) {
+  for (int i = 0; i < ip.length(); i++) {
+    char c = ip.charAt(i);
+    if (!(c >= (char)'0' && c <= (char)'9' || c >= (char)'a' && c <= (char)'f' || c >= (char)'A' && c <= (char)'F'
+        || c == (char)'.' || c == (char)':')) { return false; }
+  }
+  return ip.indexOf('.') > 0 || ip.indexOf(':') >= 0;
+}
+boolean isPrivate(String text) {
+  String ip = text.toLowerCase();
+  if (ip.startsWith('::ffff:') && ip.indexOf('.') > 0) { ip = ip.substring(7); }
+  for (def start : ['10.', '192.168.', '127.', '169.254.', 'fe8', 'fe9', 'fea', 'feb', 'fc', 'fd']) {
     if (ip.startsWith(start)) { return true; }
   }
   if (ip.startsWith('172.') || ip.startsWith('100.')) {
     int dot = ip.indexOf('.', 4);
-    int second = dot < 0 ? 0 : Integer.parseInt(ip.substring(4, dot));
+    int second = -1;
+    try { second = Integer.parseInt(ip.substring(4, dot)); } catch (Exception e) { return true; }
     if (ip.startsWith('172.')) { return second >= 16 && second < 32; }
     return second >= 64 && second < 128;
   }
-  String six = ip.toLowerCase();
-  return six == '::1' || six.startsWith('fe80:') || six.startsWith('fc') || six.startsWith('fd');
+  return ip == '::1';
 }
 def chosen = [:];
+def said = ctx['internetdata'];
+ctx.remove(params.lookup);
 for (def root : params.roots) {
-  def ip = ctx[root] instanceof Map ? ctx[root].ip : null;
+  forget(ctx, 'internetdata.' + root);
+  forget(said, root);
+  def ip = ctx[root] instanceof Map && ctx[root].ip != null ? ctx[root].ip : ctx[root + '.ip'];
   if (ip instanceof List) {
     def open = null;
     for (def one : ip) {
-      if (one instanceof String && !isPrivate(one)) { open = one; break; }
+      if (one instanceof String && isAddress(one) && !isPrivate(one)) { open = one; break; }
     }
     ip = open;
   }
   if (ip instanceof String) { chosen[root] = ['ip': ip]; }
 }
+if (said instanceof List) { said.removeIf(one -> one instanceof Map && one.isEmpty()); }
+if ((said instanceof List || said instanceof Map) && said.isEmpty()) { ctx.remove('internetdata'); }
 if (!chosen.isEmpty()) { ctx[params.lookup] = chosen; }
 """
+)
 
 # Runs after the lookups, on each of params.roots. The country and the network go where the Elastic Common Schema has
 # them, in place of what an earlier geoip processor wrote, and the rest under this brand's own name.
-SCRIPT = """
+SCRIPT = (
+    FORGET
+    + """
 for (def root : params.roots) {
   def found = ctx[params.lookup]?.get(root);
   if (found == null) { continue; }
@@ -118,10 +156,14 @@ for (def root : params.roots) {
     if (place.latitude != null && place.longitude != null) {
       geo.location = ['lat': place.latitude, 'lon': place.longitude];
     }
+    forget(ctx, root + '.geo');
+    forget(side, 'geo');
     side.geo = geo;
   }
   def more = [:];
   if (found.asn != null) {
+    forget(ctx, root + '.as');
+    forget(side, 'as');
     side['as'] = ['number': found.asn.asn];
     if (found.asn.name != null) { side['as'].organization = ['name': found.asn.name]; }
     if (found.asn.type != null) { more.as_type = found.asn.type; }
@@ -152,12 +194,18 @@ for (def root : params.roots) {
   if (!proxies.isEmpty()) { more.proxy = proxies; }
   if (!providers.isEmpty()) { more.proxy_provider = providers; }
   if (!more.isEmpty()) {
-    if (!(ctx[params.brand] instanceof Map)) { ctx[params.brand] = [:]; }
-    ctx[params.brand][root] = more;
+    // A list holds what a line says of its own there, and to Elasticsearch one more map in it is the same field.
+    if (ctx[params.brand] instanceof List) {
+      ctx[params.brand].add([(root): more]);
+    } else {
+      if (!(ctx[params.brand] instanceof Map)) { ctx[params.brand] = [:]; }
+      ctx[params.brand][root] = more;
+    }
   }
-  ctx[root] = side;
+  if (!side.isEmpty() && (ctx[root] == null || ctx[root] instanceof Map)) { ctx[root] = side; }
 }
 """
+)
 GEO = {
     'continent_code': 'continent',
     'continent_name': 'continent_name',
@@ -282,7 +330,7 @@ class Databases:
         self.site = site
 
     def open(self, what, **query):
-        url = f'{self.site}/api/v2/database/{what}?{urllib.parse.urlencode(query)}'
+        url = f'{self.site}{DATABASE_API}/{what}?{urllib.parse.urlencode(query)}'
         request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
         # Kept off the storage a download is redirected to.
         request.add_unredirected_header('Authorization', f'Bearer {self.key}')
@@ -294,7 +342,7 @@ class Databases:
             except ValueError:
                 code = None
             raise Failure(self.refusals.get(code, f'{TITLE} answered {code or error.code}')) from error
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             raise Failure(f"can't reach {TITLE}: {error}") from error
 
     def ask(self, what, **query):
@@ -346,7 +394,9 @@ def address(value, six):
 
 def documents(rows, columns):
     """The rows as documents, neighbors that say the same joined into one range: a list of single addresses has many."""
-    header = next(rows)
+    header = next(rows, None)
+    if header is None:
+        raise ValueError('it is empty')
     at = {name: position for position, name in enumerate(header)}
     first, last = (at['start_ip'], at['end_ip']) if 'start_ip' in at else (at['ip'], at['ip'])
     # A column the file has no longer is left out, as an empty value is.
@@ -405,6 +455,8 @@ def load(es, databases, database, build, columns):
 def fill(es, databases, database, build, columns, index):
     """Streams a database into an index, and answers how many ranges that made and an address in the first."""
     count, probe, waiting = 0, None, set()
+    # Asked again at the end, since a new build can come out while a long download runs.
+    sums = {sum_of(databases, database)}
     with databases.open('download', id=database, format='csvgz') as response:
         download = Hashed(response)
         pool = concurrent.futures.ThreadPoolExecutor(WORKERS)
@@ -424,11 +476,15 @@ def fill(es, databases, database, build, columns, index):
                 pass
         finally:
             pool.shutdown(cancel_futures=True)
-    if download.sha256.hexdigest() != databases.ask('checksum', id=database, format='csvgz')['checksums']['sha256']:
+    if download.sha256.hexdigest() not in sums | {sum_of(databases, database)}:
         raise Failure('the download does not match its checksum')
     if not count:
         raise Failure('the download holds no ranges')
     return count, probe
+
+
+def sum_of(databases, database):
+    return databases.ask('checksum', id=database, format='csvgz')['checksums']['sha256']
 
 
 def batches(found, build):
@@ -636,6 +692,12 @@ def update(es, databases, args):
     stale = args.fields != roots or maker != USER_AGENT
     failed = False
     loaded = {}
+    if not args.databases:
+        # A license that ended takes its flags with it, which a run that ends well would never tell anybody.
+        for old in builds:
+            if subject(old) not in {subject(database) for database in wanted}:
+                failed = True
+                say(f'{old}: your organization has no license for it any more, so nothing is looked up in it')
     for database in wanted:
         columns = DATABASES[base_of(database)][1]
         fields = [name for name, _ in typed(columns)]
@@ -681,7 +743,7 @@ def update(es, databases, args):
 
 
 def remove(es, _, args):
-    if current(es, args.pipeline)[0]:
+    if current(es, args.pipeline)[2]:
         es.call('DELETE', f'/_ingest/pipeline/{args.pipeline}')
     left = [policy for policy in sorted(policies(es)) if not drop(es, policy)]
     clear(es, 0)
@@ -699,8 +761,12 @@ def names(text):
     return [name for name in re.split(r'[\s,]+', text) if name]
 
 
+def env(name, default=None):
+    """A setting, without the line ending that a file from Windows leaves on it."""
+    return os.environ.get(name, '').strip('\r\n') or default
+
+
 def main():
-    env = os.environ.get
     parser = argparse.ArgumentParser(
         description=__doc__.split('\n\n')[0],
         epilog=f'Environment: {KEY_VARIABLE}, a key with the "Download databases" permission. ELASTICSEARCH_URL. '
@@ -719,7 +785,7 @@ def main():
         type=names,
         metavar='IDS',
         default=names(env(f'{BRAND.upper()}_DATABASES', '')),
-        help='the databases to load, such as ip_country_v1,ip_asn_v1 (default: all you are licensed for that it knows)',
+        help=f'the databases to load, such as {EXAMPLE} (default: all you are licensed for that it knows)',
     )
     parser.add_argument(
         '--fields',

@@ -319,12 +319,65 @@ listed = enriched(
 )
 equal([listed['source']['as']['number'], listed['source']['geo']['country_iso_code']], [64497, 'DE'])
 equal(listed['destination'], {'ip': ['10.0.0.1']})
-for address, network in (('172.15.0.1', None), ('172.31.0.1', None), ('100.64.0.1', None), ('fe80::1', None)):
-    equal(
-        enriched({'source': {'ip': [address, '198.51.100.10']}})['source'].get('as', {}).get('number'),
-        64497 if address != '172.15.0.1' else network,
-        address,
-    )
+for address, passed_over in (
+    ('172.15.0.1', False),
+    ('172.31.0.1', True),
+    ('100.64.0.1', True),
+    ('fe80::1', True),
+    ('febf::1', True),
+    ('::ffff:10.0.0.1', True),
+    ('172.xx.1.1', True),
+    ('172.', True),
+    ('unknown', True),
+    ('-', True),
+    ('', True),
+):
+    listed = enriched({'source': {'ip': [address, '198.51.100.10']}})
+    equal(['as' in listed['source'], 'internetdata' in listed, 'tags' in listed], [passed_over, passed_over, False], address)
+# A key with a dot in it is the same field to Elasticsearch, and an ingest pipeline has to be told so.
+network = {'as_type': 'hosting', 'as_domain': 'example.net'}
+for written in ({'source.ip': '198.51.100.10'}, {'source.ip': '198.51.100.10', 'source': {'port': 1}}):
+    dotted = enriched(written)
+    equal([dotted['source']['as']['number'], dotted['source']['geo']['country_iso_code']], [64497, 'DE'], written)
+    equal([dotted['source.ip'], dotted['internetdata']], ['198.51.100.10', {'source': network}], written)
+# What a line said of the place and the network goes in every form, or the field would hold two answers.
+for written in (
+    {'source.geo.country_iso_code': 'FR', 'source.as.number': 1},
+    {'source.geo': {'country_iso_code': 'FR'}, 'source.as': {'number': 1}},
+    {'source': {'ip': '198.51.100.10', 'geo.country_iso_code': 'FR', 'as.number': 1}},
+):
+    said_so = enriched({'source': {'ip': '198.51.100.10'}, **written})
+    equal([sorted(said_so), sorted(said_so['source'])], [['internetdata', 'source'], ['as', 'geo', 'ip']], written)
+    equal([said_so['source']['as']['number'], said_so['source']['geo']['country_iso_code']], [64497, 'DE'], written)
+# An older answer goes, and so does one that the log's sender wrote.
+equal(enriched({'source': {'ip': '10.0.0.1'}, 'internetdata': {'source': {'tor': True}}}), {'source': {'ip': '10.0.0.1'}})
+equal(
+    enriched({'source': {'ip': '198.51.100.10'}, 'internetdata': {'source': {'vpn': True}, 'client': {'vpn': True}}})[
+        'internetdata'
+    ],
+    {'source': network, 'client': {'vpn': True}},
+)
+# Written with dots or in a list it is the same field to Elasticsearch, and goes too. What isn't this pipeline's stays.
+for written in (
+    {'internetdata.source.relay': True},
+    {'internetdata.source': {'relay': True}},
+    {'internetdata': {'source.relay': True}},
+    {'internetdata': [{'source': {'relay': True}}]},
+):
+    equal(enriched({'source': {'ip': '198.51.100.10'}, **written})['internetdata'], {'source': network}, written)
+    equal(enriched({'message': 'x', **written}), {'message': 'x'}, written)
+for others in (
+    {'internetdata': {'note': 'y', 'sourced': 1}, 'internetdata.sourced.at': 2},
+    {'internetdata': [{'note': 'y'}, {'client': {'vpn': True}}]},
+):
+    equal(enriched({'message': 'x', **others}), {'message': 'x', **others})
+listed = {'internetdata': [{'note': 'y', 'source.relay': True}, {'source': {'relay': True}}]}
+equal(
+    enriched({'source': {'ip': '198.51.100.10'}, **listed})['internetdata'],
+    [{'note': 'y'}, {'source': network}],
+)
+# The place the lookups write to is the pipeline's alone.
+equal(enriched({'message': 'x', 'internetdata_lookup': {'source': {'tor': {}}}}), {'message': 'x'})
 
 # What goes wrong says so, and leaves what works alone: a download cut short, and one that is to take another's place.
 api.updated = '2026-12-25'
@@ -354,6 +407,17 @@ equal([code, 'The README lists the privileges it needs' in said], [1, True], sai
 admin.call('PUT', '/_ingest/pipeline/theirs', {'processors': [{'set': {'field': 'x', 'value': 1}}]})
 code, said = run('--pipeline', 'theirs')
 equal([code, 'that this did not make' in said], [1, True], said)
+
+# A license that ended is said once, by a run that fails, and its fields go.
+api.updated = '2026-12-26'
+api.broken.clear()
+del api.rows['ip_asn_v1']
+code, said = run()
+equal([code, 'ip_asn_v1: your organization has no license for it any more' in said], [1, True], said)
+assert '9 databases' in said, said
+equal('as' in enriched({'source': {'ip': '198.51.100.10'}})['source'], False)
+code, said = run()
+equal(code, 0, said)
 
 code, said = run('remove')
 equal(code, 0, said)

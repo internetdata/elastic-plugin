@@ -75,6 +75,8 @@ class DatabaseApi:
                 api.agents.add(self.headers['User-Agent'])
                 if self.headers['Authorization'] != 'Bearer test-key':
                     return self.answer(401, {'rc': 'UNAUTHORIZED'})
+                if not url.path.startswith('/api/v2/database/'):
+                    return self.answer(404, {'error': 'no such route'})
                 what, database = url.path.rsplit('/', 1)[1], query.get('id')
                 if what == 'list':
                     return self.answer(
