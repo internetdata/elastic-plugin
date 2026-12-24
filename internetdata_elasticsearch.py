@@ -86,9 +86,9 @@ void forget(def at, String field) {
 }
 """
 
-# Runs before the lookups: every database is asked about one address. Of a list, such as host.ip, that is the first
-# public one, since a lookup of the whole list would mix what two databases say of two addresses. What the event says
-# already under this brand's name goes, whether it's an older answer or something its sender wrote.
+# Runs before the lookups: every database is asked about one address. Of several, in a list such as host.ip or under
+# keys that Elasticsearch reads as one field, that is the first public one, since a lookup of them all would mix what
+# two databases say of two addresses. What the event says already under this brand's name goes, whether it's an older answer or something its sender wrote.
 CHOOSE = (
     FORGET
     + """
@@ -115,19 +115,28 @@ boolean isPrivate(String text) {
   }
   return ip == '::1';
 }
+void collect(def ip, List held) {
+  if (ip instanceof List) {
+    for (def one : ip) { collect(one, held); }
+  } else if (ip != null) { held.add(ip); }
+}
+void gather(def at, List held) {
+  if (at instanceof List) {
+    for (def one : at) { gather(one, held); }
+  } else if (at instanceof Map) { collect(at.ip, held); }
+}
 def chosen = [:];
 def said = ctx['internetdata'];
 ctx.remove(params.lookup);
 for (def root : params.roots) {
   forget(ctx, 'internetdata.' + root);
   forget(said, root);
-  def ip = ctx[root] instanceof Map && ctx[root].ip != null ? ctx[root].ip : ctx[root + '.ip'];
-  if (ip instanceof List) {
-    def open = null;
-    for (def one : ip) {
-      if (one instanceof String && isAddress(one) && !isPrivate(one)) { open = one; break; }
-    }
-    ip = open;
+  List held = new ArrayList();
+  gather(ctx[root], held);
+  collect(ctx[root + '.ip'], held);
+  def ip = held.size() == 1 ? held[0] : null;
+  for (def one : held) {
+    if (one instanceof String && isAddress(one) && !isPrivate(one)) { ip = one; break; }
   }
   if (ip instanceof String) { chosen[root] = ['ip': ip]; }
 }
@@ -166,13 +175,13 @@ for (def root : params.roots) {
       geo.location = ['lat': place.latitude, 'lon': place.longitude];
     }
     forget(ctx, root + '.geo');
-    forget(side, 'geo');
+    forget(ctx[root], 'geo');
     side.geo = geo;
   }
   def more = [:];
   if (found.asn != null) {
     forget(ctx, root + '.as');
-    forget(side, 'as');
+    forget(ctx[root], 'as');
     side['as'] = ['number': found.asn.asn];
     if (found.asn.name != null) { side['as'].organization = ['name': found.asn.name]; }
     if (found.asn.type != null) { more.as_type = found.asn.type; }
@@ -213,7 +222,10 @@ for (def root : params.roots) {
       ctx[params.brand][root] = more;
     }
   }
-  if (!side.isEmpty() && (ctx[root] == null || ctx[root] instanceof Map)) { ctx[root] = side; }
+  if (side.isEmpty()) { continue; }
+  // In a list of maps, one more map is the same field to Elasticsearch.
+  if (ctx[root] instanceof List) { ctx[root].add(side); }
+  else if (ctx[root] == null || ctx[root] instanceof Map) { ctx[root] = side; }
 }
 """
 )

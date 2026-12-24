@@ -340,6 +340,15 @@ for written in ({'source.ip': '198.51.100.10'}, {'source.ip': '198.51.100.10', '
     dotted = enriched(written)
     equal([dotted['source']['as']['number'], dotted['source']['geo']['country_iso_code']], [64497, 'DE'], written)
     equal([dotted['source.ip'], dotted['internetdata']], ['198.51.100.10', {'source': network}], written)
+# Every form is the same field to Elasticsearch, so an address beside an internal one, or in a list of maps, is looked up.
+beside = enriched({'source.ip': '198.51.100.10', 'source': {'ip': '10.0.0.1'}})
+equal([beside['source']['as']['number'], beside['internetdata']], [64497, {'source': network}])
+maps = [{'port': 1, 'geo': {'country_iso_code': 'FR'}, 'as.number': 1}, {'ip': '10.0.0.1'}, {'ip': ['198.51.100.10']}]
+listed = enriched({'source': maps})
+equal(listed['source'][:3], [{'port': 1}, *maps[1:]])
+equal([listed['source'][3]['as']['number'], listed['source'][3]['geo']['country_iso_code']], [64497, 'DE'])
+equal([len(listed['source']), listed['internetdata']], [4, {'source': network}])
+equal(enriched({'source': [{'ip': '10.0.0.1'}, {'port': 1}]}), {'source': [{'ip': '10.0.0.1'}, {'port': 1}]})
 # What a line said of the place and the network goes in every form, or the field would hold two answers.
 for written in (
     {'source.geo.country_iso_code': 'FR', 'source.as.number': 1},
