@@ -99,7 +99,7 @@ Most of the databases are rebuilt every day. Run the loader once a day, such as 
 17 11 * * * . /etc/internetdata.env && python3 /opt/internetdata_elasticsearch.py
 ```
 
-It loads only what has a new build. Each build goes into an index of its own, the enrich policy reads that index, and Elasticsearch moves to it at once, so no event goes without in between. When something fails, the last build stays in use, and the loader says why and exits with `1`. It does so once when a license has ended too, since that database's fields stop coming. The `build` field of each policy says which build it holds.
+It loads only what has a new build. Each build goes into an index of its own, the enrich policy reads that index, and Elasticsearch moves to it at once, so no event goes without in between. When something fails, the last build stays in use, and the loader says why and exits with `1`. It also exits with `1` when a license has ended and no other database takes that one's place. The `build` field of each policy says which build it holds.
 
 ## Fields
 
@@ -130,7 +130,7 @@ Where `ip` is a list, as `host.ip` is, the first public address in it is looked 
 | `--fields` | `source,destination` | Whose `.ip` to look up, such as `client,server` or `host` |
 | `--pipeline` | `internetdata` | The name of the ingest pipeline |
 
-It reads `ELASTICSEARCH_USERNAME` and `ELASTICSEARCH_PASSWORD` in place of an API key, and `ELASTICSEARCH_CA_CERTS`, a file with the certificate of your own authority. `python3 internetdata_elasticsearch.py remove` takes the pipeline and its policies away again. **Take it out of `logs@custom`, and out of any other pipeline that names it, first**: Elasticsearch deletes it all the same, and then refuses every document that comes through the other one. Two pipelines, with `--pipeline`, share the policies of the databases they have in common.
+It reads `ELASTICSEARCH_USERNAME` and `ELASTICSEARCH_PASSWORD` in place of an API key, and `ELASTICSEARCH_CA_CERTS`, a file with the certificate of your own authority. `python3 internetdata_elasticsearch.py remove` takes the pipeline and its policies away again. **Take it out of `logs@custom`, and out of any other pipeline that names it, first**: Elasticsearch deletes it all the same, and then refuses every document that comes through the other one. Two pipelines, with `--pipeline`, share the policies of the databases they have in common. Give each its own `--fields`, since the later one replaces what the other said of the same field.
 
 ## What it costs
 

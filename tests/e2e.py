@@ -349,6 +349,15 @@ for written in (
     said_so = enriched({'source': {'ip': '198.51.100.10'}, **written})
     equal([sorted(said_so), sorted(said_so['source'])], [['internetdata', 'source'], ['as', 'geo', 'ip']], written)
     equal([said_so['source']['as']['number'], said_so['source']['geo']['country_iso_code']], [64497, 'DE'], written)
+# A city that fits the country stays, written with dots too.
+for written in (
+    {'source.ip': '198.51.100.10', 'source.geo.country_iso_code': 'DE', 'source.geo.city_name': 'Berlin'},
+    {'source': {'ip': '198.51.100.10', 'geo.country_iso_code': 'DE', 'geo.city_name': 'Berlin'}},
+    {'source.ip': '198.51.100.10', 'source.geo': {'country_iso_code': 'DE', 'city_name': 'Berlin'}},
+):
+    fits = enriched(written)
+    equal([fits['source']['geo']['city_name'], fits['source']['geo']['continent_name']], ['Berlin', 'Europe'], written)
+    equal([key for key in [*fits, *fits['source']] if 'geo.' in key or '.geo' in key], [], written)
 # An older answer goes, and so does one that the log's sender wrote.
 equal(enriched({'source': {'ip': '10.0.0.1'}, 'internetdata': {'source': {'tor': True}}}), {'source': {'ip': '10.0.0.1'}})
 equal(
@@ -376,6 +385,8 @@ equal(
     enriched({'source': {'ip': '198.51.100.10'}, **listed})['internetdata'],
     [{'note': 'y'}, {'source': network}],
 )
+# A bare value beside the answer would have Elasticsearch refuse the document.
+equal(enriched({'source': {'ip': '198.51.100.10'}, 'internetdata': ['x']})['internetdata'], [{'source': network}])
 # The place the lookups write to is the pipeline's alone.
 equal(enriched({'message': 'x', 'internetdata_lookup': {'source': {'tor': {}}}}), {'message': 'x'})
 

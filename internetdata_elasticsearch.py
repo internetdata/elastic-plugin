@@ -142,14 +142,23 @@ if (!chosen.isEmpty()) { ctx[params.lookup] = chosen; }
 SCRIPT = (
     FORGET
     + """
+void gather(def at, String field, Map held) {
+  if (!(at instanceof Map)) { return; }
+  for (def entry : at.entrySet()) {
+    if (entry.getKey().startsWith(field + '.')) { held[entry.getKey().substring(field.length() + 1)] = entry.getValue(); }
+  }
+  if (at[field] instanceof Map) { held.putAll(at[field]); }
+}
 for (def root : params.roots) {
   def found = ctx[params.lookup]?.get(root);
   if (found == null) { continue; }
   def side = ctx[root] instanceof Map ? ctx[root] : [:];
   def place = found.geolocation != null ? found.geolocation : found.country;
   if (place?.country != null) {
-    boolean agrees = found.geolocation == null && side.geo instanceof Map && side.geo.country_iso_code == place.country;
-    def geo = agrees ? side.geo : [:];
+    Map had = [:];
+    gather(ctx, root + '.geo', had);
+    gather(side, 'geo', had);
+    def geo = found.geolocation == null && had.country_iso_code == place.country ? had : [:];
     for (def field : params.geo.entrySet()) {
       if (place[field.getValue()] != null) { geo[field.getKey()] = place[field.getValue()]; }
     }
@@ -194,8 +203,10 @@ for (def root : params.roots) {
   if (!proxies.isEmpty()) { more.proxy = proxies; }
   if (!providers.isEmpty()) { more.proxy_provider = providers; }
   if (!more.isEmpty()) {
-    // A list holds what a line says of its own there, and to Elasticsearch one more map in it is the same field.
+    // A list holds what a line says of its own there, and to Elasticsearch one more map in it is the same field. A bare
+    // value beside a map is refused, and the document with it.
     if (ctx[params.brand] instanceof List) {
+      ctx[params.brand].removeIf(one -> !(one instanceof Map));
       ctx[params.brand].add([(root): more]);
     } else {
       if (!(ctx[params.brand] instanceof Map)) { ctx[params.brand] = [:]; }
