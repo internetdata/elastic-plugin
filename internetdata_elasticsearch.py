@@ -34,7 +34,7 @@ import zlib
 
 BRAND = 'internetdata'
 TITLE = 'InternetData'
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 SITE = 'https://internetdata.io'
 DATABASE_API = '/api/v2/database'
 EXAMPLE = 'ip_country_v1,ip_asn_v1'
