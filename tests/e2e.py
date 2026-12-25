@@ -381,6 +381,14 @@ for written in (
 berlin = {'country_iso_code': 'DE', 'city_name': 'Berlin'}
 listed = enriched({'source': [{'ip': '198.51.100.10', 'geo': berlin}, {'ip': '10.0.0.1', 'geo': {**berlin, 'city_name': 'Bonn'}}]})
 equal([listed['source'][-1]['geo']['city_name'], len(listed['source'])], ['Berlin', 3])
+# It is there the second time through too, as when an event is reindexed.
+equal(enriched(listed)['source'][-1]['geo']['city_name'], 'Berlin')
+# Of two maps with that address, the one that agrees on the country has the city, in either order.
+new_york = {'ip': '198.51.100.10', 'geo': {'country_iso_code': 'US', 'city_name': 'New York'}}
+for maps in ([new_york, {'ip': '198.51.100.10', 'geo': berlin}], [{'ip': '198.51.100.10', 'geo': berlin}, new_york]):
+    equal(enriched({'source': maps})['source'][-1]['geo']['city_name'], 'Berlin', maps)
+bare = [new_york, {'ip': '198.51.100.10', 'geo': {'country_iso_code': 'DE'}}]
+equal('city_name' in enriched({'source': bare})['source'][-1]['geo'], False)
 # An older answer goes, and so does one that the log's sender wrote.
 equal(enriched({'source': {'ip': '10.0.0.1'}, 'internetdata': {'source': {'tor': True}}}), {'source': {'ip': '10.0.0.1'}})
 equal(

@@ -201,11 +201,12 @@ for (def root : params.roots) {
     gather(ctx, root + '.geo', had);
     gather(side, 'geo', had);
     if (ctx[root] instanceof List) {
-      // Only what the map that holds this address says.
+      // Only what one map that holds this address says, since two of them can name two places.
       for (def one : ctx[root]) {
-        if (one instanceof Map && (one.ip == found.ip || one.ip instanceof List && one.ip.contains(found.ip))) {
-          gather(one, 'geo', had);
-        }
+        if (!(one instanceof Map) || one.ip != found.ip && !(one.ip instanceof List && one.ip.contains(found.ip))) { continue; }
+        Map here = [:];
+        gather(one, 'geo', here);
+        if (here.country_iso_code == place.country) { had = here; break; }
       }
     }
     def geo = found.geolocation == null && had.country_iso_code == place.country ? had : [:];
@@ -265,7 +266,11 @@ for (def root : params.roots) {
   }
   if (side.isEmpty()) { continue; }
   // In a list of maps, one more map is the same field to Elasticsearch.
-  if (ctx[root] instanceof List) { ctx[root].add(side); }
+  if (ctx[root] instanceof List) {
+    // With its address, by which a second time through this pipeline finds what it says.
+    side.ip = found.ip;
+    ctx[root].add(side);
+  }
   else if (ctx[root] == null || ctx[root] instanceof Map) { ctx[root] = side; }
 }
 """
