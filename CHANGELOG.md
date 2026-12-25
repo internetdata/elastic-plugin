@@ -2,6 +2,16 @@
 
 What each release changed for you, newest first. Each line is a commit's summary, linked to its full description and diff.
 
+## 1.0.2 - 2026-12-25
+
+Download the loader again and run it once, and it makes your pipeline anew with all of these.
+
+### Fixes
+
+- Look an address up wherever a log line writes it: beside an internal one, as `"source.ip"` next to `source`, or in a list of maps. Its sender could hide it from the lookup that way ([`fd36509`](https://github.com/internetdata/elastic-plugin/commit/fd36509c36c16f7274fbfec9ad9e6131edbeb99f))
+- Pass over text that only looks like an address, such as `203.0.113.9:443` or `1.2.3`, for the real one after it ([`20db14b`](https://github.com/internetdata/elastic-plugin/commit/20db14b062026afee5ba579b81293df05061a940))
+- Keep the city written beside an address in a list when it fits the country, as outside a list ([`20db14b`](https://github.com/internetdata/elastic-plugin/commit/20db14b062026afee5ba579b81293df05061a940))
+
 ## 1.0.1 - 2026-12-24
 
 Download the loader again and run it once, and it makes your pipeline anew with all of these.
