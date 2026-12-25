@@ -59,6 +59,9 @@ class DatabaseApi:
         self.downloads = []
         self.broken = set()
         self.truncated = set()
+        # Whose checksum is answered once, and refused when it's asked for again.
+        self.once = set()
+        self.sums = []
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -103,6 +106,9 @@ class DatabaseApi:
                     self.send_header('Location', f'/storage/{database}')
                     self.send_header('Content-Length', '0')
                     return self.end_headers()
+                api.sums.append(database)
+                if database in api.once and api.sums.count(database) > 1:
+                    return self.answer(500, {'rc': 'INTERNAL'})
                 digest = '0' * 64 if database in api.broken else hashlib.sha256(api.file(database)).hexdigest()
                 return self.answer(200, {'checksums': {'sha256': digest}})
 

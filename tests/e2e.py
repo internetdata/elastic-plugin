@@ -1,5 +1,6 @@
 """The loader and its pipeline in a real Elasticsearch, which scripts/e2e.sh starts: python3 tests/e2e.py <its URL>"""
 
+import argparse
 import json
 import os
 import subprocess
@@ -451,6 +452,64 @@ assert '9 databases' in said, said
 equal('as' in enriched({'source': {'ip': '198.51.100.10'}})['source'], False)
 code, said = run()
 equal(code, 0, said)
+# IP Country knows the country alone of what IP Geolocation knew, so the city's going is said, and never the reverse.
+geolocation = api.rows.pop('ip_geolocation_v1')
+code, said = run()
+equal([code, 'ip_geolocation_v1: your organization has no license for it any more' in said], [1, True], said)
+only = enriched({'source': {'ip': '198.51.100.10'}})['source']['geo']
+equal([only['country_iso_code'], 'city_name' in only], ['DE', False])
+api.rows['ip_geolocation_v1'] = geolocation
+code, said = run()
+equal([code, 'license' in said], [0, False], said)
+
+# A download that is what its checksum says is kept, though the checksum can't be asked for twice.
+api.updated = '2026-12-27'
+api.sums.clear()
+api.once.add('tor_ip_v1')
+code, said = run()
+equal([code, 'tor_ip_v1: loaded 20261227' in said], [0, True], said)
+api.once.clear()
+
+# Two databases take other columns at once, and the first is not made again: the second one is, all the same.
+both = ['ip_country_v1', 'hosting_ip_v1']
+code, said = run('--databases', ','.join(both))
+equal(code, 0, said)
+admin.call('PUT', '/_ingest/pipeline/internetdata', {**loader.pipeline({}, ['source']), '_meta': {}})
+for database in both:
+    policy = f'internetdata-{database}'
+    column = {'range': {'type': 'ip_range'}, 'provider': {'type': 'keyword'}}
+    admin.call('PUT', '/internetdata-old', {'mappings': {'properties': column}})
+    admin.call('DELETE', f'/_enrich/policy/{policy}')
+    config = {'indices': 'internetdata-old', 'match_field': 'range', 'enrich_fields': ['provider']}
+    admin.call('PUT', f'/_enrich/policy/{policy}', {'range': config})
+    admin.call('POST', f'/_enrich/policy/{policy}/_execute')
+    admin.call('DELETE', '/internetdata-old')
+admin.call('PUT', '/_ingest/pipeline/internetdata', loader.pipeline(dict.fromkeys(both, '20261226'), ['source']))
+execute = loader.execute
+
+
+def broken(es, database, *rest):
+    if database == both[0]:
+        raise loader.Failure('its policy did not run')
+    execute(es, database, *rest)
+
+
+loader.execute = broken
+asked = argparse.Namespace(databases=both, fields=['source'], pipeline='internetdata')
+equal(loader.update(admin, loader.Databases('test-key', f'http://127.0.0.1:{api.port}'), asked), True)
+loader.execute = execute
+equal(enriched({'source': {'ip': '198.51.100.10'}})['internetdata']['source']['hosting_provider'], 'example_hosting')
+
+# The last license ends, and nothing old is answered: the pipeline stays, for one that names it, and looks nothing up.
+code, said = run()
+equal(code, 0, said)
+api.rows.clear()
+code, said = run()
+equal([code, said.count('has no license for it any more'), 'looks nothing up' in said], [1, 9, True], said)
+event = {'source': {'ip': '198.51.100.10'}}
+equal([enriched({**event, 'internetdata': {'source': {'tor': True}}}), loader.policies(admin)], [event, {}])
+code, said = run()
+equal([code, 'any more' in said, 'looks nothing up' in said], [1, False, True], said)
 
 code, said = run('remove')
 equal(code, 0, said)
