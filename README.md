@@ -139,7 +139,7 @@ It reads `ELASTICSEARCH_USERNAME` and `ELASTICSEARCH_PASSWORD` in place of an AP
 
 ## Development
 
-`python3 -m unittest discover tests` runs the tests that need no Elasticsearch, and `bash scripts/e2e.sh` the rest, in Docker, on Elasticsearch 9.5, 8.19 and 7.17.
+`python3 -m unittest discover tests` runs the tests that need no Elasticsearch, and `bash scripts/e2e.sh` the rest, in Docker, on Elasticsearch 9.6, 8.19 and 7.17.
 
 ## Other Libraries
 

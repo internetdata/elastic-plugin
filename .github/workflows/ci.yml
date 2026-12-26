@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        version: ['9.5.8', '8.19.26', '7.17.28']
+        version: ['9.6.0', '8.19.26', '7.17.28']
     steps:
       - uses: actions/checkout@v7
       - run: bash scripts/e2e.sh ${{ matrix.version }}
