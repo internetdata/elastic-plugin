@@ -2,6 +2,18 @@
 
 What each release changed for you, newest first. Each line is a commit's summary, linked to its full description and diff.
 
+## 1.0.3 - 2026-12-26
+
+Download the loader again and run it once, and it makes your pipeline anew with all of these.
+
+### Fixes
+
+- Take the lookups out of the pipeline when the last license ends, so events stop getting old answers, and exit with `1` ([`8e6bf72`](https://github.com/internetdata/elastic-plugin/commit/8e6bf72e7292edba1664bcef900d6ea9da40fc99))
+- Say so, and exit with `1`, when IP Geolocation's license ends and only the country goes on being answered ([`8e6bf72`](https://github.com/internetdata/elastic-plugin/commit/8e6bf72e7292edba1664bcef900d6ea9da40fc99))
+- Keep a download that matches its checksum when the checksum can't be asked for a second time ([`8e6bf72`](https://github.com/internetdata/elastic-plugin/commit/8e6bf72e7292edba1664bcef900d6ea9da40fc99))
+- Carry on with the next database when the columns of several change at once and one can't be loaded again ([`8e6bf72`](https://github.com/internetdata/elastic-plugin/commit/8e6bf72e7292edba1664bcef900d6ea9da40fc99))
+- Keep the city written beside an address in a list when an event goes through the pipeline again ([`ecbb267`](https://github.com/internetdata/elastic-plugin/commit/ecbb267fb547c2fd914f873e7bcc6c5613687534))
+
 ## 1.0.2 - 2026-12-25
 
 Download the loader again and run it once, and it makes your pipeline anew with all of these.
